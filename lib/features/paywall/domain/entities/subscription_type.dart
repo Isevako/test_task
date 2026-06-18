@@ -1,0 +1,4 @@
+enum SubscriptionType {
+  month,
+  year,
+}

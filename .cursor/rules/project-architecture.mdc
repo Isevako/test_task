@@ -1,0 +1,135 @@
+---
+description: Базовая архитектура Flutter-проекта (Clean Architecture, слои, тема, нейминг)
+alwaysApply: true
+---
+
+# Архитектура проекта
+
+## Общие принципы
+
+- Clean Architecture: зависимости только **внутрь** (presentation → domain ← data).
+- State management: **Riverpod** с code generation (`@riverpod`, `@Riverpod`), если проект на Riverpod.
+- Навигация: declarative router (например **go_router**), если принят в проекте.
+- Ошибки: **`Either<Failure, T>`** (`dartz`) на границах repository и use case.
+- Импорты: **package imports**, не relative (если так принято в проекте).
+- Следуй lint/format правилам репозитория (line length, trailing commas, explicit types).
+- После `@freezed`, `@JsonSerializable`, `@riverpod`, `part` — запускай **code generation проекта** (`build_runner`, `flutter gen-l10n` и т.д.).
+
+## Структура проекта
+
+Поддерживаются оба варианта — следуй тому, что уже есть в репозитории:
+
+```
+lib/features/<feature>/              # single-package app
+packages/<module>/lib/features/      # monorepo / modular packages
+packages/<shared>/                   # core, ui_kit, network и т.д.
+```
+
+Не навязывай monorepo, если проект single-package.
+
+## Слои фичи (обязательная структура)
+
+```
+features/<feature_name>/
+├── data/
+│   ├── data_source/     # abstract + *Impl, возвращает DTO, бросает исключения
+│   ├── dto/             # сериализуемые модели API
+│   ├── mappers/         # DTO → Entity (статические методы)
+│   └── repository/      # *RepositoryImpl
+├── domain/
+│   ├── entities/        # immutable business-модели
+│   ├── repository/      # abstract *Repository
+│   └── usecases/        # use case + params
+├── presentation/
+│   ├── constants/       # UI-константы фичи
+│   ├── pages/           # экраны
+│   ├── state/           # immutable page state
+│   └── widgets/         # «глупые» виджеты (sections/, fields/…)
+└── riverpod/            # providers, controllers, DI (или bloc/cubit — по стеку проекта)
+```
+
+**Запрещено:** `presentation/utils/`, `helpers/`, `common/` внутри фичи без явной причины.
+
+Вместо utils:
+- форматирование дат/цен — приватные методы виджета или mapper;
+- константы — `presentation/constants/`;
+- бизнес-логика — use case или state holder (Notifier / Cubit);
+- маппинг — `data/mappers/`.
+
+## Нейминг
+
+Используй **единый префикс фичи** на все публичные типы слоя (`{FeaturePrefix}*`).
+
+| Сущность | Паттерн | Пример |
+|----------|---------|--------|
+| DTO | `{Name}Dto`, файл `snake_case_dto.dart` | `order_dto.dart` → `OrderDto` |
+| Entity | `{Name}Entity` | `order_entity.dart` → `OrderEntity` |
+| Repository (interface) | `{Feature}Repository` | `OrderRepository` |
+| Repository (impl) | `{Feature}RepositoryImpl` | `OrderRepositoryImpl` |
+| DataSource | `{Feature}RemoteDataSource` + `*Impl` | в одном файле |
+| Mapper | `{Domain}Mapper`, статический класс | `OrderMapper.toEntity()` |
+| UseCase | `{Verb}{Noun}UseCase` + `{Verb}{Noun}Params` | `GetOrdersUseCase` |
+| Services / DI bag | `{Feature}Services` | рядом с фичей или в корне модуля |
+| Controller / Notifier | `{Feature}Controller` | `@riverpod` + `AsyncNotifier` |
+| Page state | `{Feature}PageState` | `presentation/state/` |
+| Page | `{feature}_page.dart` | `OrderListPage` |
+| Widget | `{prefix}_{name}_widget.dart` | `order_list_item_widget.dart` |
+| Bottom sheet | `{name}_bottom_sheet.dart` | `order_filter_bottom_sheet.dart` |
+| Provider | `{name}_provider.dart` | `order_services_provider.dart` |
+
+## Data layer
+
+- DTO: `@JsonSerializable()` (или принятый в проекте сериализатор), `part '*.g.dart'`.
+- DataSource: `abstract class` + `*Impl`; **не** возвращает Entity — только DTO/proto/raw response; **без** обработки ошибок — бросает исключения (`CacheException` и т.п.).
+- Repository impl: `try/catch` вокруг data source → `Either<Failure, T>`; маппинг исключений в **feature-specific** `Failure` (sealed).
+- Mapper: `DTO → Entity`; обратный маппинг — отдельный mapper в data layer, не в UI.
+
+## Domain layer
+
+- Entity: простые immutable-кlassы; варианты — `sealed` / enum.
+- Деньги: хранить в **минимальных единицах** (копейки, cents) на domain-слое; форматирование — в presentation.
+- UseCase: один публичный метод (`call` / `execute`), возвращает `Either<Failure, T>`; params — в том же файле или рядом.
+- Repository interface: только domain-типы, без DTO и Flutter-зависимостей; методы возвращают `Either<Failure, T>`.
+- Failures: `sealed class {Feature}Failure extends Failure` в `domain/failures/`.
+
+## Presentation layer
+
+- **Страница смотрит один state provider**; ветвление: loading / error / data.
+- Виджеты — по возможности `StatelessWidget`, данные через конструктор, **без подписки на state в листьях**.
+- Не использовать `GlobalKey` для чтения состояния формы — состояние в Notifier/Cubit.
+- Строки — через локализацию проекта (ARB, intl и т.д.), не хардкод.
+- Не хардкодить цвета, отступы, размеры шрифтов.
+
+## State management (Riverpod)
+
+- **DI фичи — один `{feature}_services_provider`**: внутри провайдера вручную собирай data sources → repository → `{Feature}Services`. Не создавай отдельные провайдеры для repository, data source, mapper и т.п., если об этом явно не попросили.
+- Исключение — shared-инфраструктура уровня `core/` (например, HTTP-клиент), если она реально переиспользуется между фичами.
+- Controller/notifier — отдельный провайдер экрана.
+- Не создавай derived/read-провайдеры (`onboardingCompleted`, `isLoggedIn` и т.п.) — читай данные через `{Feature}Services` и use cases напрямую.
+- Controller: `@riverpod class XController extends _$XController`, `Future<PageState> build()`.
+- Оркестрация use cases — в controller/notifier, не на page.
+- Результат use case обрабатывай через **`fold`**: `(failure) => throw failure`, `(data) => ...`.
+- **`throw` в notifier/provider** → Riverpod сам переводит провайдер в `AsyncError`.
+- После изменений аннотированных провайдеров — code generation.
+
+## Тема и UI
+
+- Цвета и типографика — через **design system / ThemeExtension**, не `Color(0xFF…)` inline.
+- Отступы и радиусы — design tokens / UI constants проекта.
+- Кнопки, инпуты, карточки — компоненты DS, не raw `ElevatedButton` без причины.
+- Feature-specific стили — `presentation/constants/` или расширение темы; переиспользуемые виджеты — в shared UI-модуле.
+- Новый design token добавляй в UI-модуль, если он нужен в нескольких фичах.
+
+## HTTP и инфраструктура
+
+- HTTP-клиент и interceptors — из shared network/core модуля проекта.
+- Base URL и endpoints — централизованно (constants, env, url builder).
+- Логирование — через logger проекта, не `print` в production-коде.
+
+## Чеклист перед merge
+
+- [ ] Нет `utils/` в presentation
+- [ ] Domain не импортирует Flutter/data
+- [ ] DTO не утекают в presentation
+- [ ] Code generation и formatter/linter пройдены
+- [ ] Строки локализованы, не захардкожены

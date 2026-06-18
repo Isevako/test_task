@@ -1,0 +1,158 @@
+---
+description: Пошаговое создание новой фичи (scaffold, слои, providers, UI)
+globs: lib/features/**/*.dart,packages/**/lib/features/**/*.dart
+alwaysApply: false
+---
+
+# Создание фичи
+
+Перед началом определи:
+- **расположение** (`lib/features/` или `packages/<module>/lib/features/`);
+- **префикс нейминга** (`Order`, `Profile`, `Checkout`…);
+- **точку входа** (route / deeplink);
+- **эталонную фичу** в текущем репозитории — копируй её структуру и стиль, не выдумывай новый.
+
+## Шаг 0. Scaffold
+
+Создай папки слоёв вручную или через scaffold/template **проекта** (если есть).
+Если шаблона нет — скопируй skeleton из существующей фичи-эталона.
+
+```
+features/<feature_name>/
+├── data/
+├── domain/
+├── presentation/
+└── riverpod/   # или bloc/, cubit/ — по стеку проекта
+```
+
+## Шаг 1. Domain (сначала контракт)
+
+1. `domain/entities/{name}_entity.dart` — immutable, без JSON/Flutter.
+2. `domain/failures/{feature}_failure.dart` — sealed failures фичи.
+3. `domain/repository/{feature}_repository.dart` — abstract interface; методы → `Either<Failure, T>`.
+4. `domain/usecases/{verb}_{name}_use_case.dart`:
+   - `{Verb}{Name}Params` в том же файле;
+   - один публичный метод → `Either<Failure, T>`;
+   - делегирует в repository.
+
+## Шаг 2. Data
+
+1. `data/dto/{name}_dto.dart` — сериализуемая модель + generated part.
+2. `data/data_source/{feature}_remote_data_source.dart` — abstract + `*Impl`.
+3. `data/mappers/{name}_mapper.dart` — `static Entity toEntity(Dto dto)`.
+4. `data/repository/{feature}_repository_impl.dart` — `try/catch` data source → `Either`; маппинг в feature failures.
+
+## Шаг 3. DI + state layer
+
+1. `{feature}_services.dart` (или аналог) — собирает use cases:
+
+```dart
+class OrderServices {
+  OrderServices({required this.repository})
+    : getOrdersUseCase = GetOrdersUseCase(repository: repository);
+
+  final OrderRepository repository;
+  final GetOrdersUseCase getOrdersUseCase;
+}
+```
+
+2. `{feature}_services_provider.dart` — **единственный DI-провайдер фичи** (Riverpod):
+   внутри `build`/`call` собери data sources → repository → `{Feature}Services`.
+   Не выноси repository и data source в отдельные `@Riverpod`, если об этом явно не попросили.
+
+```dart
+@Riverpod(keepAlive: true)
+Future<OrderServices> orderServices(Ref ref) async {
+  final remoteDataSource = OrderRemoteDataSourceImpl(
+    client: ref.watch(httpClientProvider),
+  );
+  final repository = OrderRepositoryImpl(remoteDataSource: remoteDataSource);
+  return OrderServices(repository: repository);
+}
+```
+
+3. `{feature}_controller.dart` — screen controller/notifier:
+   - загрузка данных в `build()` / `onInit`;
+   - side effects (refresh, submit) — методы controller;
+   - use case → `fold`: Left → `throw failure`, Right → обновление state.
+
+```dart
+final result = await ref.read(orderServicesProvider.future)
+    .then((s) => s.getOrdersUseCase.call(params));
+
+result.fold(
+  (failure) => throw failure,
+  (orders) => state = AsyncData(orders),
+);
+```
+
+4. Запусти code generation проекта.
+
+## Шаг 4. Presentation state + page
+
+1. `presentation/state/{feature}_page_state.dart` — immutable, все данные для UI.
+2. `presentation/pages/{feature}_page.dart` — один источник state, ветвление по status:
+
+```dart
+ref.watch(orderControllerProvider).when(
+  loading: () => ...,
+  error: (error, _) => ...,
+  data: (state) => ...,
+);
+```
+
+3. Page **не** вызывает repository/data source напрямую.
+
+## Шаг 5. Widgets
+
+```
+presentation/widgets/
+├── sections/       # крупные блоки экрана
+├── fields/         # поля формы
+├── loading/        # скелетоны
+├── error/          # error states
+└── {domain}/       # доменные подвиджеты
+```
+
+Правила:
+- файл: `{prefix}_{name}_widget.dart`;
+- класс: `{Prefix}{Name}Widget`;
+- `StatelessWidget`, все данные — props;
+- stateful widget / `ConsumerWidget` — только если нужна локальная подписка;
+- bottom sheets: `{name}_bottom_sheet.dart` + static `show()` или factory на page.
+
+## Шаг 6. Локализация и навигация
+
+- Строки — в файлы локализации проекта → codegen.
+- Route — в конфиг навигации проекта; path по принятой в репозитории конвенции.
+
+## Шаг 7. Тема
+
+- Цвета/типографика — через ThemeExtension / design system проекта.
+- Spacing и radius — design tokens, не magic numbers.
+- Если нужен новый token для нескольких фич — добавь в shared UI-модуль.
+
+## Антипаттерны (не делать)
+
+- ❌ `presentation/utils/format_helpers.dart`
+- ❌ Entity/DTO на page или в widget
+- ❌ `GlobalKey` для сбора формы
+- ❌ Бизнес-логика в `build()`
+- ❌ Repository, пробрасывающий сырые exceptions в UI без mapping в `Either`
+- ❌ try/catch в data source (обработка — только в repository)
+- ❌ Новый use case без регистрации в DI/services
+- ❌ Отдельные `@Riverpod` на каждый слой (data source, repository…) вместо сборки в `{feature}_services_provider`
+- ❌ Derived/read-провайдеры поверх services (`onboardingCompleted`, `isSubscribed`…) — используй services + use cases
+- ❌ Хардкод URL, строк, цветов
+- ❌ Relative imports (если проект этого запрещает)
+
+## Definition of Done для фичи
+
+- [ ] Domain → Data → DI/State → Presentation (сверху вниз)
+- [ ] Один controller/notifier на экран
+- [ ] PageState покрывает все UI-состояния
+- [ ] Widgets без доступа к data layer
+- [ ] Локализация + codegen
+- [ ] Route подключён
+- [ ] Code generation, linter и formatter пройдены
+- [ ] Нет папки `utils/` в presentation
